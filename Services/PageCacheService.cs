@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
+using Avalonia;
 using Avalonia.Controls;
+using Avalonia.VisualTree;
 
 namespace MinecraftConnectTool.Services;
 
@@ -9,6 +11,11 @@ public interface IPageCacheService
     Control? GetOrCreatePage(string pageKey, Func<Control> factory);
     void ClearCache();
     void RemovePage(string pageKey);
+}
+
+internal interface IPageCacheEvictionAware
+{
+    void OnEvictedFromPageCache();
 }
 
 /// <summary>
@@ -93,12 +100,32 @@ public class PageCacheService : IPageCacheService
 
         if (_pageCache.TryGetValue(lruKey, out var page))
         {
-            // 尝试释放页面资源
-            if (page is IDisposable disposable)
-            {
-                disposable.Dispose();
-            }
+            ReleasePage(page);
             _pageCache.Remove(lruKey);
+        }
+    }
+
+    private static void ReleasePage(Control page)
+    {
+        if (page is IDisposable disposable)
+            disposable.Dispose();
+
+        if (page.DataContext is not IPageCacheEvictionAware viewModel)
+            return;
+
+        if (!page.IsAttachedToVisualTree())
+        {
+            viewModel.OnEvictedFromPageCache();
+            return;
+        }
+
+        // A transition can still display an evicted page.
+        page.DetachedFromVisualTree += OnDetached;
+
+        void OnDetached(object? sender, VisualTreeAttachmentEventArgs e)
+        {
+            page.DetachedFromVisualTree -= OnDetached;
+            viewModel.OnEvictedFromPageCache();
         }
     }
 
@@ -109,10 +136,7 @@ public class PageCacheService : IPageCacheService
             // 始终尝试释放所有缓存页面的资源（优化内存管理）
             foreach (var page in _pageCache.Values)
             {
-                if (page is IDisposable disposable)
-                {
-                    disposable.Dispose();
-                }
+                ReleasePage(page);
             }
 
             _pageCache.Clear();
@@ -126,12 +150,7 @@ public class PageCacheService : IPageCacheService
         {
             if (_pageCache.TryGetValue(pageKey, out var page))
             {
-                // 始终尝试释放页面资源（优化内存管理）
-                if (page is IDisposable disposable)
-                {
-                    disposable.Dispose();
-                }
-
+                ReleasePage(page);
                 _pageCache.Remove(pageKey);
             }
 

@@ -13,6 +13,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Net.Http;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace MinecraftConnectTool.ViewModels;
@@ -29,7 +30,7 @@ public partial class FirstLaunchWizardViewModel : ViewModelBase
 
     public int TotalPages => 5;
 
-    partial void OnCurrentPageChanged(int value)
+    partial void OnCurrentPageChanged(int oldValue, int newValue)
     {
         OnPropertyChanged(nameof(IsPage1Visible));
         OnPropertyChanged(nameof(IsPage2Visible));
@@ -37,6 +38,16 @@ public partial class FirstLaunchWizardViewModel : ViewModelBase
         OnPropertyChanged(nameof(IsPage4Visible));
         OnPropertyChanged(nameof(IsModCheckConsentPageVisible));
         OnPropertyChanged(nameof(ProgressValue));
+
+        if (newValue is 3 or 4)
+        {
+            if (oldValue is not (3 or 4))
+                _ = DownloadPresetImagesAsync();
+        }
+        else
+        {
+            ReleasePresetPreviews();
+        }
     }
 
     public bool IsPage1Visible => CurrentPage == 1;
@@ -217,6 +228,8 @@ public partial class FirstLaunchWizardViewModel : ViewModelBase
 
     [ObservableProperty]
     private Bitmap? _preset4Image;
+
+    private CancellationTokenSource? _presetPreviewLoad;
 
     // 预设图片原图URL
     private const string Preset1OriginalUrl = "https://api.mct.mczlf.loft.games/WebResource/shouanren.png";
@@ -624,53 +637,50 @@ public partial class FirstLaunchWizardViewModel : ViewModelBase
     /// </summary>
     private async Task DownloadPresetImagesAsync()
     {
+        using var load = new CancellationTokenSource();
+        _presetPreviewLoad = load;
+        var cancellationToken = load.Token;
         var configDir = LocalStorageService.TempDirectory;
-        Directory.CreateDirectory(configDir);
 
-        // 每个预设独立try-catch，防止单个失败阻断后续下载
-        await DownloadSinglePresetAsync(configDir, "shouanren.png",
-            "https://api.mct.mczlf.loft.games/WebResource/shouanren.png",
-            path => { Preset1ImagePath = path; },
-            bmp => { Preset1Image = bmp; });
-
-        await DownloadSinglePresetAsync(configDir, "lucia.jpg",
-            "https://api.mct.mczlf.loft.games/WebResource/lucia.jpg",
-            path => { Preset2ImagePath = path; },
-            bmp => { Preset2Image = bmp; });
-
-        await DownloadSinglePresetAsync(configDir, "mcback.jpg",
-            "https://api.mct.mczlf.loft.games/WebResource/mcback.jpg",
-            path => { Preset3ImagePath = path; },
-            bmp => { Preset3Image = bmp; });
-
-        await DownloadSinglePresetAsync(configDir, "YouShouBack.jpg",
-            "https://api.mct.mczlf.loft.games/WebResource/YouShouBack.jpg",
-            path => { Preset4ImagePath = path; },
-            bmp => { Preset4Image = bmp; });
+        try
+        {
+            await DownloadSinglePresetAsync(configDir, "shouanren.png", Preset1OriginalUrl,
+                bmp => Preset1Image = bmp, cancellationToken);
+            await DownloadSinglePresetAsync(configDir, "lucia.jpg", Preset2OriginalUrl,
+                bmp => Preset2Image = bmp, cancellationToken);
+            await DownloadSinglePresetAsync(configDir, "mcback.jpg", Preset3OriginalUrl,
+                bmp => Preset3Image = bmp, cancellationToken);
+            await DownloadSinglePresetAsync(configDir, "YouShouBack.jpg", Preset4OriginalUrl,
+                bmp => Preset4Image = bmp, cancellationToken);
+        }
+        finally
+        {
+            if (ReferenceEquals(_presetPreviewLoad, load))
+                _presetPreviewLoad = null;
+        }
     }
 
     /// <summary>
     /// 下载单个预设图片，异常不影响其他预设
     /// </summary>
     private async Task DownloadSinglePresetAsync(string configDir, string fileName, string url,
-        Action<string> setImagePath, Action<Bitmap?> setImage)
+        Action<Bitmap> setImage, CancellationToken cancellationToken)
     {
+        if (cancellationToken.IsCancellationRequested)
+            return;
+
         try
         {
             var filePath = Path.Combine(configDir, fileName);
             if (!File.Exists(filePath))
-            {
-                using var httpClient = new HttpClient();
-                httpClient.Timeout = TimeSpan.FromSeconds(30);
-                var bytes = await httpClient.GetByteArrayAsync(url);
-                await File.WriteAllBytesAsync(filePath, bytes);
-            }
-            setImagePath(filePath);
-            if (File.Exists(filePath))
-            {
-                var bmp = await LoadThumbnailAsync(filePath, 300, 80);
-                setImage(bmp);
-            }
+                await DownloadPresetFileAsync(url, filePath, TimeSpan.FromSeconds(30), cancellationToken);
+
+            await Task.Yield();
+            cancellationToken.ThrowIfCancellationRequested();
+            setImage(new Bitmap(filePath));
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
         }
         catch (Exception ex)
         {
@@ -678,24 +688,21 @@ public partial class FirstLaunchWizardViewModel : ViewModelBase
         }
     }
 
-    /// <summary>
-    /// 加载缩略图（降低画质）
-    /// </summary>
-    private async Task<Bitmap?> LoadThumbnailAsync(string imagePath, int targetWidth, int targetHeight)
+    internal void ReleasePresetPreviews()
     {
-        try
-        {
-            // 直接加载原图，但可以在需要时添加缩放逻辑
-            // 由于Avalonia的Bitmap不支持直接缩放，这里先直接加载
-            // 后续可以考虑使用SkiaSharp等库进行高质量缩放
-            await Task.Yield(); // 让出线程
-            return new Bitmap(imagePath);
-        }
-        catch (Exception ex)
-        {
-            Console.WriteLine($"加载缩略图失败: {ex.Message}");
-            return null;
-        }
+        var load = _presetPreviewLoad;
+        _presetPreviewLoad = null;
+        load?.Cancel();
+
+        var preset1 = Preset1Image;
+        var preset2 = Preset2Image;
+        var preset3 = Preset3Image;
+        var preset4 = Preset4Image;
+        Preset1Image = Preset2Image = Preset3Image = Preset4Image = null;
+        preset1?.Dispose();
+        preset2?.Dispose();
+        preset3?.Dispose();
+        preset4?.Dispose();
     }
 
     /// <summary>
@@ -717,10 +724,7 @@ public partial class FirstLaunchWizardViewModel : ViewModelBase
             }
 
             // 下载完整图片
-            using var httpClient = new HttpClient();
-            httpClient.Timeout = TimeSpan.FromSeconds(60);
-            var bytes = await httpClient.GetByteArrayAsync(imageUrl);
-            await File.WriteAllBytesAsync(fullImagePath, bytes);
+            await DownloadPresetFileAsync(imageUrl, fullImagePath, TimeSpan.FromSeconds(60));
             Console.WriteLine($"已下载完整图片: {fileName}");
 
             return fullImagePath;
@@ -731,6 +735,31 @@ public partial class FirstLaunchWizardViewModel : ViewModelBase
             // 失败时返回缩略图路径作为备用
             var configDir = LocalStorageService.TempDirectory;
             return Path.Combine(configDir, fileName.Replace("_full", ""));
+        }
+    }
+
+    private static async Task DownloadPresetFileAsync(string url, string path, TimeSpan timeout,
+        CancellationToken cancellationToken = default)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(timeout);
+        var token = deadline.Token;
+        var partialPath = path + "." + Guid.NewGuid().ToString("N") + ".download";
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+
+        try
+        {
+            using var client = new HttpClient();
+            using var input = await client.GetStreamAsync(url, token);
+            await using (var output = new FileStream(partialPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, useAsync: true))
+                await input.CopyToAsync(output, token);
+
+            token.ThrowIfCancellationRequested();
+            File.Move(partialPath, path, overwrite: true);
+        }
+        finally
+        {
+            File.Delete(partialPath);
         }
     }
 
@@ -822,7 +851,6 @@ public partial class FirstLaunchWizardViewModel : ViewModelBase
         {
             case 2:
                 ApplyStorageAndDefaultConfigSettings();
-                _ = DownloadPresetImagesAsync();
                 break;
 
             case 3:
@@ -843,6 +871,8 @@ public partial class FirstLaunchWizardViewModel : ViewModelBase
     {
         // 标记已完成首次引导
         ConfigService.Write("AlreadyFirstGuild", true);
+
+        ReleasePresetPreviews();
 
         // 清理未使用的临时图片
         CleanupUnusedImages();

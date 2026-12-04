@@ -153,10 +153,10 @@ sealed class Program
     /// <summary>
     /// 获取 Win32 渲染模式列表
     /// </summary>
-    private static Win32RenderingMode[] GetWin32RenderingModes()
+    private static Win32RenderingMode[] GetWin32RenderingModes(bool performanceModeEnabled)
     {
         // 性能模式强制使用软件渲染
-        if (IsPerformanceModeEnabled())
+        if (performanceModeEnabled)
         {
             return [Win32RenderingMode.Software];
         }
@@ -172,12 +172,24 @@ sealed class Program
 
     // Avalonia configuration, don't remove; also used by visual designer.
     public static AppBuilder BuildAvaloniaApp()
-        => AppBuilder.Configure<App>()
+    {
+        var builder = AppBuilder.Configure<App>()
             .UsePlatformDetect()
             .WithInterFont()
-            .LogToTrace()
-            .With(new Win32PlatformOptions
-            {
-                RenderingMode = GetWin32RenderingModes()
-            });
+            .LogToTrace();
+
+        if (!OperatingSystem.IsWindows())
+            return builder;
+
+        var performanceModeEnabled = IsPerformanceModeEnabled();
+        builder.With(new Win32PlatformOptions
+        {
+            RenderingMode = GetWin32RenderingModes(performanceModeEnabled)
+        });
+
+        if (!performanceModeEnabled)
+            builder.With(new SkiaOptions { MaxGpuResourceSizeBytes = 12 * 1024 * 1024 });
+
+        return builder;
+    }
 }

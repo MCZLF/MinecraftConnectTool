@@ -74,7 +74,7 @@ public partial class MainWindow : Window
     private bool _isPerformanceModeEnabled;
     private string _aiServerUrl = string.Empty;
     private int _aiTimeoutSeconds = 120;
-    private Bitmap? _backgroundBitmap;
+    private IImage? _backgroundPhoto;
     private string? _currentBackgroundPath;
     private System.Threading.CancellationTokenSource? _conflictProgramToastCancellationTokenSource;
 
@@ -123,6 +123,11 @@ public partial class MainWindow : Window
         
         // 窗口加载完成后更新导航状态
         Loaded += OnWindowLoaded;
+        SizeChanged += (_, _) =>
+        {
+            if (_backgroundPhoto is Controls.ViewportPhoto photo && _cachedBackgroundImage is { } image)
+                photo.OnResize(image);
+        };
         
         // 监听窗口状态变化，更新最大化按钮图标
         PropertyChanged += OnWindowPropertyChanged;
@@ -299,24 +304,26 @@ public partial class MainWindow : Window
 
         if (enablePhotoBackground && !string.IsNullOrEmpty(photoPath) && File.Exists(photoPath))
         {
-            // 路径未变化时复用已有 Bitmap，避免重复解码
+            // 路径未变化时复用已有背景，避免重复解码
             if (!string.Equals(_currentBackgroundPath, photoPath, StringComparison.OrdinalIgnoreCase))
             {
                 try
                 {
                     backgroundImage.Source = null;
-                    _backgroundBitmap?.Dispose();
-                    _backgroundBitmap = null;
+                    (_backgroundPhoto as IDisposable)?.Dispose();
+                    _backgroundPhoto = null;
 
-                    // 加载图片
-                    _backgroundBitmap = new Bitmap(photoPath);
+                    if (OperatingSystem.IsWindows() && !_isPerformanceModeEnabled
+                        && !string.Equals(ConfigService.Read("RenderingMode", "SystemDefault"), "Cpu", StringComparison.OrdinalIgnoreCase))
+                        _backgroundPhoto = Controls.ViewportPhoto.TryLoad(photoPath);
+                    _backgroundPhoto ??= new Bitmap(photoPath);
                     _currentBackgroundPath = photoPath;
                 }
                 catch (Exception ex)
                 {
                     Console.WriteLine($"加载背景图片失败: {ex.Message}");
                     _currentBackgroundPath = null;
-                    _backgroundBitmap = null;
+                    _backgroundPhoto = null;
                     ResetToOpaqueBackground(backgroundImage, backgroundOverlay, titleBarBackground, leftNavBackground, leftNavControlGlass, rightContentBackground, rightContentControlGlass);
                     return;
                 }
@@ -324,7 +331,7 @@ public partial class MainWindow : Window
 
             try
             {
-                backgroundImage.Source = _backgroundBitmap;
+                backgroundImage.Source = _backgroundPhoto;
                 backgroundImage.IsVisible = true;
                 backgroundImage.Opacity = 1;
                 
@@ -351,8 +358,8 @@ public partial class MainWindow : Window
         {
             backgroundImage.Source = null;
             backgroundImage.IsVisible = false;
-            _backgroundBitmap?.Dispose();
-            _backgroundBitmap = null;
+            (_backgroundPhoto as IDisposable)?.Dispose();
+            _backgroundPhoto = null;
             _currentBackgroundPath = null;
             ResetToOpaqueBackground(backgroundImage, backgroundOverlay, titleBarBackground, leftNavBackground, leftNavControlGlass, rightContentBackground, rightContentControlGlass);
         }
@@ -1033,14 +1040,14 @@ public partial class MainWindow : Window
         // 释放内存监控服务
         _memoryMonitorService?.Dispose();
 
-        // 释放背景 Bitmap 资源
+        // 释放照片背景资源
         _cachedBackgroundImage ??= this.FindControl<Image>("BackgroundImage");
         if (_cachedBackgroundImage != null)
         {
             _cachedBackgroundImage.Source = null;
         }
-        _backgroundBitmap?.Dispose();
-        _backgroundBitmap = null;
+        (_backgroundPhoto as IDisposable)?.Dispose();
+        _backgroundPhoto = null;
 
         TempRunLogService.Cleanup();
     }

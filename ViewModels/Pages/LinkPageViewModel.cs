@@ -18,7 +18,7 @@ using MinecraftConnectTool.Services;
 
 namespace MinecraftConnectTool.ViewModels.Pages;
 
-public partial class LinkPageViewModel : ViewModelBase
+public partial class LinkPageViewModel : ViewModelBase, IPageCacheEvictionAware
 {
     // ========== 基础字段 ==========
     public string role = "0"; // 0=未开启  1=房主 2=加入方
@@ -31,6 +31,7 @@ public partial class LinkPageViewModel : ViewModelBase
     private readonly ModCheckSession _modCheck = new(CoreMode.Link);
     public ModCheckProgress ModCheckProgress => _modCheck.Progress;
     private bool _hasShownPlayerListDegraded;
+    private bool _roomOperationStarted;
 
     // ========== 事件 ==========
     /// <summary>
@@ -54,7 +55,6 @@ public partial class LinkPageViewModel : ViewModelBase
     private string _logText = "";
 
     private const int MaxLogEntries = 1_000;
-    private const int MaxUiLogTextLength = 300_000;
     private const int UiLogEmergencyTrimLength = 260_000;
     private const int MaxUiLogEntryLength = 4_000;
     private static readonly string LogTrimNotice = $"...(前面日志已省略，完整日志请使用 AI 日志分析或 APPLog.ini)...{Environment.NewLine}";
@@ -136,17 +136,7 @@ public partial class LinkPageViewModel : ViewModelBase
         lock (_logTextLock)
         {
             _uiLogUpdateQueued = false;
-            var builder = new StringBuilder(Math.Min(MaxUiLogTextLength + LogTrimNotice.Length, _uiLogTextLength + LogTrimNotice.Length));
-            if (_uiLogTrimmed)
-            {
-                builder.Append(LogTrimNotice);
-            }
-
-            foreach (var entry in _uiLogEntries)
-            {
-                builder.Append(entry);
-            }
-            logText = builder.ToString();
+            logText = UiLogText.Create(_uiLogEntries, _uiLogTextLength, _uiLogTrimmed ? LogTrimNotice : "");
         }
 
         LogText = logText;
@@ -359,6 +349,17 @@ public partial class LinkPageViewModel : ViewModelBase
         P2PStateService.StateChanged += OnCoreRunningStateChanged;
 
         InitializeLog();
+    }
+
+    void IPageCacheEvictionAware.OnEvictedFromPageCache()
+    {
+        if (_roomOperationStarted)
+            return;
+
+        _playerListService.Kicked -= OnPlayerKicked;
+        _playerListService.RoomClosed -= OnRoomClosed;
+        _playerListService.LogMessage -= OnPlayerListLogMessage;
+        P2PStateService.StateChanged -= OnCoreRunningStateChanged;
     }
     
     /// <summary>
@@ -776,6 +777,7 @@ public partial class LinkPageViewModel : ViewModelBase
     [RelayCommand]
     public async Task StartRoomAsync()
     {
+        _roomOperationStarted = true;
         role = "1";
         string processName = GetProcessName();
 
@@ -904,6 +906,7 @@ public partial class LinkPageViewModel : ViewModelBase
     [RelayCommand]
     public async Task JoinRoomAsync()
     {
+        _roomOperationStarted = true;
         string user = JoinCode?.Trim() ?? string.Empty;
         if (string.IsNullOrWhiteSpace(user))
         {
@@ -1115,6 +1118,7 @@ public partial class LinkPageViewModel : ViewModelBase
 
     public async Task StopLinkAsync(bool notifyGuests = true)
     {
+        _roomOperationStarted = true;
         ResetStoppedState();
 
         // 清理玩家管理房间

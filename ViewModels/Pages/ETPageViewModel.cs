@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Runtime;
-using System.Text;
 using System.Threading.Tasks;
 using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
@@ -12,7 +11,7 @@ using MinecraftConnectTool.Views;
 
 namespace MinecraftConnectTool.ViewModels.Pages;
 
-public partial class ETPageViewModel : ViewModelBase, IDisposable
+public partial class ETPageViewModel : ViewModelBase, IDisposable, IPageCacheEvictionAware
 {
     #region 属性
 
@@ -20,7 +19,6 @@ public partial class ETPageViewModel : ViewModelBase, IDisposable
     private string _logText = "";
 
     private const int MaxLogEntries = 1_000;
-    private const int MaxUiLogTextLength = 300_000;
     private const int UiLogEmergencyTrimLength = 260_000;
     private const int MaxUiLogEntryLength = 4_000;
     private const int MaxRecentErrorMessages = 128;
@@ -105,17 +103,7 @@ public partial class ETPageViewModel : ViewModelBase, IDisposable
         lock (_logTextLock)
         {
             _uiLogUpdateQueued = false;
-            var builder = new StringBuilder(Math.Min(MaxUiLogTextLength + LogTrimNotice.Length, _uiLogTextLength + LogTrimNotice.Length));
-            if (_uiLogTrimmed)
-            {
-                builder.Append(LogTrimNotice);
-            }
-
-            foreach (var entry in _uiLogEntries)
-            {
-                builder.Append(entry);
-            }
-            logText = builder.ToString();
+            logText = UiLogText.Create(_uiLogEntries, _uiLogTextLength, _uiLogTrimmed ? LogTrimNotice : "");
         }
 
         LogText = logText;
@@ -540,6 +528,7 @@ public partial class ETPageViewModel : ViewModelBase, IDisposable
     [RelayCommand]
     private async Task OpenRoom()
     {
+        _roomOperationStarted = true;
         var playerName = await GetPlayerName();
         if (playerName == null) return;
 
@@ -606,6 +595,7 @@ public partial class ETPageViewModel : ViewModelBase, IDisposable
     [RelayCommand]
     private async Task JoinRoom()
     {
+        _roomOperationStarted = true;
         if (string.IsNullOrWhiteSpace(JoinPromptCode))
         {
             AddLog("请输入提示码");
@@ -662,6 +652,7 @@ public partial class ETPageViewModel : ViewModelBase, IDisposable
     [RelayCommand]
     public async Task StopET()
     {
+        _roomOperationStarted = true;
         AddLog("正在停止ET核心...");
         var success = await _etService.StopETAsync();
         if (!success)
@@ -829,13 +820,16 @@ public partial class ETPageViewModel : ViewModelBase, IDisposable
     #region IDisposable
 
     private bool _disposed;
+    private bool _roomOperationStarted;
 
-    public void Dispose()
+    void IPageCacheEvictionAware.OnEvictedFromPageCache()
     {
-        if (_disposed) return;
-        _disposed = true;
-        _modCheck.EndHost();
+        if (!_roomOperationStarted)
+            UnsubscribeFromSharedEvents();
+    }
 
+    private void UnsubscribeFromSharedEvents()
+    {
         _etService.LogMessage -= OnLogMessage;
         _etService.ProgressChanged -= OnProgressChanged;
         _etService.CoreStarted -= OnCoreStarted;
@@ -847,7 +841,14 @@ public partial class ETPageViewModel : ViewModelBase, IDisposable
         _etService.ErrorOccurred -= OnErrorOccurred;
         _etService.NodesFetched -= OnNodesFetched;
         P2PStateService.StateChanged -= OnP2PStateChanged;
+    }
 
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _modCheck.EndHost();
+        UnsubscribeFromSharedEvents();
         _etService.Dispose();
         LogTextChanged = null;
 

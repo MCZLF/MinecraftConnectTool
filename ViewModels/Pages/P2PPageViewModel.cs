@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Runtime;
-using System.Text;
 using System.Threading.Tasks;
 using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
@@ -11,7 +10,7 @@ using MinecraftConnectTool.Views;
 
 namespace MinecraftConnectTool.ViewModels.Pages;
 
-public partial class P2PPageViewModel : ViewModelBase, IDisposable
+public partial class P2PPageViewModel : ViewModelBase, IDisposable, IPageCacheEvictionAware
 {
     #region 属性
 
@@ -25,7 +24,6 @@ public partial class P2PPageViewModel : ViewModelBase, IDisposable
     private string _logText = "";
 
     private const int MaxLogEntries = 1_000;
-    private const int MaxUiLogTextLength = 300_000;
     private const int UiLogEmergencyTrimLength = 260_000;
     private const int MaxUiLogEntryLength = 4_000;
     private const string LogTrimNotice = "...(前面日志已省略，完整日志请使用 AI 日志分析或 APPLog.ini)...\n";
@@ -107,17 +105,7 @@ public partial class P2PPageViewModel : ViewModelBase, IDisposable
         lock (_logTextLock)
         {
             _uiLogUpdateQueued = false;
-            var builder = new StringBuilder(Math.Min(MaxUiLogTextLength + LogTrimNotice.Length, _uiLogTextLength + LogTrimNotice.Length));
-            if (_uiLogTrimmed)
-            {
-                builder.Append(LogTrimNotice);
-            }
-
-            foreach (var entry in _uiLogEntries)
-            {
-                builder.Append(entry);
-            }
-            logText = builder.ToString();
+            logText = UiLogText.Create(_uiLogEntries, _uiLogTextLength, _uiLogTrimmed ? LogTrimNotice : "");
         }
 
         LogText = logText;
@@ -243,6 +231,7 @@ public partial class P2PPageViewModel : ViewModelBase, IDisposable
     private bool _isPlayerListConnected;
 
     private bool _hasShownPlayerListDegraded;
+    private bool _roomOperationStarted;
 
     // 主状态指示灯 (badge3)
     [ObservableProperty]
@@ -700,6 +689,7 @@ public partial class P2PPageViewModel : ViewModelBase, IDisposable
     [RelayCommand]
     private async Task OpenRoom()
     {
+        _roomOperationStarted = true;
         AddLog("=== 开始开启联机房间 ===");
         
         // 同步配置到服务
@@ -755,6 +745,7 @@ public partial class P2PPageViewModel : ViewModelBase, IDisposable
     [RelayCommand]
     private async Task JoinRoom()
     {
+        _roomOperationStarted = true;
         // 验证输入
         if (string.IsNullOrWhiteSpace(RoomCode))
         {
@@ -871,6 +862,7 @@ public partial class P2PPageViewModel : ViewModelBase, IDisposable
     [RelayCommand]
     public async Task StopP2P()
     {
+        _roomOperationStarted = true;
         AddLog("正在停止P2P核心...");
         
         // 清理玩家管理房间
@@ -1013,6 +1005,20 @@ public partial class P2PPageViewModel : ViewModelBase, IDisposable
 
     private bool _disposed;
 
+    void IPageCacheEvictionAware.OnEvictedFromPageCache()
+    {
+        if (!_roomOperationStarted)
+            UnsubscribeFromSharedEvents();
+    }
+
+    private void UnsubscribeFromSharedEvents()
+    {
+        P2PStateService.StateChanged -= OnP2PStateChanged;
+        _playerListService.Kicked -= OnPlayerKicked;
+        _playerListService.RoomClosed -= OnRoomClosed;
+        _playerListService.LogMessage -= OnPlayerListLogMessage;
+    }
+
     public void Dispose()
     {
         if (_disposed) return;
@@ -1029,12 +1035,7 @@ public partial class P2PPageViewModel : ViewModelBase, IDisposable
         _p2pService.NatTypeDetected -= OnNatTypeDetected;
         _p2pService.StatusChanged -= OnStatusChanged;
         _p2pService.ErrorOccurred -= OnErrorOccurred;
-        P2PStateService.StateChanged -= OnP2PStateChanged;
-        
-        // 取消玩家列表服务事件订阅
-        _playerListService.Kicked -= OnPlayerKicked;
-        _playerListService.RoomClosed -= OnRoomClosed;
-        _playerListService.LogMessage -= OnPlayerListLogMessage;
+        UnsubscribeFromSharedEvents();
 
         // 释放P2P服务资源
         _p2pService.Dispose();

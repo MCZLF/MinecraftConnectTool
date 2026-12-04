@@ -40,7 +40,10 @@ artifacts/
 
 # Publish output
 publish/
+/publishlight/
 [Pp]roperties/[Pp]ublish[Pp]rofiles/
 
 # Project specific
 temp/
+/.dbg/
+/ersAdministrator.trae-cnbuiltin_skillsTRAE-debuggertoolsdebug-serverpythondebug-server.py*

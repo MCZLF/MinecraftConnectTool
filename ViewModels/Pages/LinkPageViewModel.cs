@@ -7,10 +7,11 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Runtime;
 using System.Text;
+using System.Text.Json;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
-using System.Timers;
-using Newtonsoft.Json;
+using Timer = System.Timers.Timer;
 using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
@@ -287,7 +288,8 @@ public partial class LinkPageViewModel : ViewModelBase, IPageCacheEvictionAware
 
     // ========== 轮询相关 ==========
     private System.Timers.Timer? _statusTimer;
-    private string statusCommandFeedback = string.Empty;
+    private sealed record StatusRequest(Process Process, string Id, long SentAt);
+    private StatusRequest? _pendingStatus;
 
     // ========== 平台检测 ==========
     private static bool IsWindows => OperatingSystem.IsWindows();
@@ -844,29 +846,8 @@ public partial class LinkPageViewModel : ViewModelBase, IPageCacheEvictionAware
             process.StartInfo.RedirectStandardError = true;
             process.StartInfo.CreateNoWindow = true;
 
-            // JSON 日志解析
-            void OnOutputLine(string line)
-            {
-                if (string.IsNullOrWhiteSpace(line)) return;
-                try
-                {
-                    var obj = Newtonsoft.Json.JsonConvert.DeserializeObject<Newtonsoft.Json.Linq.JObject>(line);
-                    if (obj != null && obj["msg"] != null)
-                        log(obj["msg"]!.ToString());
-                    else
-                        log(line);
-                }
-                catch { log(line); }
-            }
-
-            process.OutputDataReceived += (s, args) =>
-            {
-                if (!string.IsNullOrEmpty(args.Data)) OnOutputLine(args.Data);
-            };
-            process.ErrorDataReceived += (s, args) =>
-            {
-                if (!string.IsNullOrEmpty(args.Data)) OnOutputLine(args.Data);
-            };
+            process.OutputDataReceived += OnCoreOutput;
+            process.ErrorDataReceived += OnCoreOutput;
 
             process.Start();
             _linkProcess = process;
@@ -1013,29 +994,8 @@ public partial class LinkPageViewModel : ViewModelBase, IPageCacheEvictionAware
             process.StartInfo.RedirectStandardError = true;
             process.StartInfo.CreateNoWindow = true;
 
-            // JSON 日志解析
-            void OnOutputLine(string line)
-            {
-                if (string.IsNullOrWhiteSpace(line)) return;
-                try
-                {
-                    var obj = Newtonsoft.Json.JsonConvert.DeserializeObject<Newtonsoft.Json.Linq.JObject>(line);
-                    if (obj != null && obj["msg"] != null)
-                        log(obj["msg"]!.ToString());
-                    else
-                        log(line);
-                }
-                catch { log(line); }
-            }
-
-            process.OutputDataReceived += (s, args) =>
-            {
-                if (!string.IsNullOrEmpty(args.Data)) OnOutputLine(args.Data);
-            };
-            process.ErrorDataReceived += (s, args) =>
-            {
-                if (!string.IsNullOrEmpty(args.Data)) OnOutputLine(args.Data);
-            };
+            process.OutputDataReceived += OnCoreOutput;
+            process.ErrorDataReceived += OnCoreOutput;
 
             process.Start();
             process.BeginOutputReadLine();
@@ -1194,75 +1154,95 @@ public partial class LinkPageViewModel : ViewModelBase, IPageCacheEvictionAware
     // ========== 状态轮询 ==========
     private void StartStatusPolling()
     {
-        _statusTimer?.Stop();
-        _statusTimer?.Dispose();
-
-        _statusTimer = new Timer(1000) { AutoReset = true };
-        _statusTimer.Elapsed += (_, __) => SendStatusCommand();
-        _statusTimer.Start();
+        StopStatusPolling();
+        var timer = new Timer(1000) { AutoReset = true };
+        _statusTimer = timer;
+        timer.Elapsed += (_, _) => SendStatusCommand(timer);
+        timer.Start();
     }
 
-    private void SendStatusCommand()
+    private void SendStatusCommand(Timer timer)
     {
-        if (_linkProcess == null || _linkProcess.HasExited) return;
+        var process = _linkProcess;
+        if (_statusTimer != timer || process == null)
+            return;
 
-        string id = Guid.NewGuid().ToString("N");
-        string cmdJson = $"{{\"id\":\"{id}\",\"order\":\"status\"}}";
-
-        statusCommandFeedback = string.Empty;
-
-        DataReceivedEventHandler? outputFilter = null;
-        DataReceivedEventHandler? errorFilter = null;
-
-        outputFilter = (s, e) => HandlePossibleResponse(e.Data, id, ref outputFilter, ref errorFilter);
-        errorFilter = (s, e) => HandlePossibleResponse(e.Data, id, ref outputFilter, ref errorFilter);
-
-        _linkProcess.OutputDataReceived += outputFilter;
-        _linkProcess.ErrorDataReceived += errorFilter;
-
+        var pending = Volatile.Read(ref _pendingStatus);
+        var now = Environment.TickCount64;
+        if (pending?.Process == process && now - pending.SentAt < 5000)
+            return;
+        var request = new StatusRequest(process, Guid.NewGuid().ToString("N"), now);
+        if (Interlocked.CompareExchange(ref _pendingStatus, request, pending) != pending)
+            return;
         try
         {
-            _linkProcess.StandardInput.WriteLine(cmdJson);
-            IsLabelVisible = true;
-        }
-        catch { }
-    }
-
-    private void HandlePossibleResponse(string? line, string expectId, ref DataReceivedEventHandler? outputFilter, ref DataReceivedEventHandler? errorFilter)
-    {
-        if (string.IsNullOrWhiteSpace(line)) return;
-
-        try
-        {
-            var obj = Newtonsoft.Json.JsonConvert.DeserializeObject<Newtonsoft.Json.Linq.JObject>(line);
-            if (obj == null || obj["id"] == null || (string?)obj["id"] != expectId) return;
-
-            bool ok = obj["success"] != null && (bool)obj["success"]!;
-            string msg = obj["msg"]?.ToString() ?? string.Empty;
-            statusCommandFeedback = msg;
-            
-            // 更新工作模式badge
-            WorkModeBadgeText = $"工作模式:{msg}";
-            IsWorkModeBadgeVisible = true;
-            IsLabelVisible = true;
-            LabelText = $"工作模式:{msg}";
-
-            if (_linkProcess != null && outputFilter != null && errorFilter != null)
+            if (_statusTimer == timer && !process.HasExited)
             {
-                _linkProcess.OutputDataReceived -= outputFilter;
-                _linkProcess.ErrorDataReceived -= errorFilter;
+                process.StandardInput.WriteLine($"{{\"id\":\"{request.Id}\",\"order\":\"status\"}}");
+                return;
             }
         }
-        catch { }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+        }
+        Interlocked.CompareExchange(ref _pendingStatus, null, request);
+    }
+
+    private void OnCoreOutput(object sender, DataReceivedEventArgs e)
+    {
+        var line = e.Data;
+        if (string.IsNullOrWhiteSpace(line))
+            return;
+
+        var msg = line;
+        string? status = null;
+        try
+        {
+            using var document = JsonDocument.Parse(line);
+            var root = document.RootElement;
+            if (root.ValueKind == JsonValueKind.Object)
+            {
+                var hasMessage = root.TryGetProperty("msg", out var message);
+                if (hasMessage)
+                    msg = message.ToString();
+
+                var pending = Volatile.Read(ref _pendingStatus);
+                if (pending != null && ReferenceEquals(pending.Process, sender)
+                    && root.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.String
+                    && id.ValueEquals(pending.Id)
+                    && Interlocked.CompareExchange(ref _pendingStatus, null, pending) == pending)
+                    status = hasMessage ? msg : string.Empty;
+            }
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException)
+        {
+            // Non-JSON output still belongs in the complete log.
+        }
+        log(msg);
+
+        if (status != null && _statusTimer is { } timer)
+        {
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (_statusTimer != timer || !ReferenceEquals(_linkProcess, sender))
+                    return;
+                WorkModeBadgeText = $"工作模式:{status}";
+                IsWorkModeBadgeVisible = true;
+                IsLabelVisible = true;
+                LabelText = WorkModeBadgeText;
+            });
+        }
     }
 
     public void StopStatusPolling()
     {
-        if (_statusTimer != null)
+        var timer = _statusTimer;
+        _statusTimer = null;
+        Interlocked.Exchange(ref _pendingStatus, null);
+        if (timer != null)
         {
-            _statusTimer.Stop();
-            _statusTimer.Dispose();
-            _statusTimer = null;
+            timer.Stop();
+            timer.Dispose();
             IsLabelVisible = false;
             IsWorkModeBadgeVisible = false;
             WorkModeBadgeText = "";

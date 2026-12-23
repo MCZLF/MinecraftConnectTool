@@ -198,7 +198,8 @@ internal sealed class MinecraftVersionMetadata
     {
         try
         {
-            using var archive = ZipFile.OpenRead(path);
+            using var file = File.OpenRead(path);
+            using var archive = MinecraftJarArchive.Open(file);
             return ReadJarVersion(archive);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or JsonException)
@@ -209,10 +210,10 @@ internal sealed class MinecraftVersionMetadata
 
     internal static string? ReadJarVersion(ZipArchive archive)
     {
-        var entry = archive.GetEntry("version.json");
-        if (entry == null || entry.Length is <= 0 or > MaxMetadataSize)
+        var bytes = MinecraftJarArchive.ReadEntry(archive, "version.json", MaxMetadataSize);
+        if (bytes == null)
             return null;
-        using var stream = entry.Open();
+        using var stream = new MemoryStream(bytes, writable: false);
         using var json = JsonDocument.Parse(stream);
         return MinecraftRelease(ReadString(json.RootElement, "id")) ?? MinecraftRelease(ReadString(json.RootElement, "name"));
     }

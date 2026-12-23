@@ -35,8 +35,25 @@ public partial class App : Application, IDisposable
     {
         // 注册Avalonia UI线程异常处理
         Dispatcher.UIThread.UnhandledException += OnUIThreadException;
+        if (OperatingSystem.IsWindows())
+            Window.IsVisibleProperty.Changed.AddClassHandler<Window>((window, change) =>
+            {
+                if (change.NewValue is true)
+                {
+                    Win32Properties.RemoveWndProcHookCallback(window, IgnoreUnsupportedIconRequest);
+                    Win32Properties.AddWndProcHookCallback(window, IgnoreUnsupportedIconRequest);
+                }
+            });
         
         AvaloniaXamlLoader.Load(this);
+    }
+
+    private static IntPtr IgnoreUnsupportedIconRequest(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        // Avalonia 11.3.6 throws for WM_GETICON values other than SMALL, BIG and SMALL2.
+        if (message == 0x007f && (ulong)wParam.ToInt64() > 2)
+            handled = true;
+        return IntPtr.Zero;
     }
     
     /// <summary>

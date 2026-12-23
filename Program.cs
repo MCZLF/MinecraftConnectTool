@@ -6,8 +6,6 @@ using System.IO;
 using System.Linq;
 using System.Runtime;
 using System.Runtime.InteropServices;
-using System.Text.Json;
-using System.Text.Json.Nodes;
 using MinecraftConnectTool.Services;
 
 namespace MinecraftConnectTool;
@@ -31,7 +29,7 @@ sealed class Program
         try
         {
             // Windows 平台尝试以管理员权限启动
-            if (OperatingSystem.IsWindows() && !args.Contains("--admin"))
+            if (OperatingSystem.IsWindows() && !args.Contains("--admin") && !args.Contains(WindowsRenderStartupRecovery.RetryArgument))
             {
                 TryRestartAsAdmin();
             }
@@ -45,6 +43,15 @@ sealed class Program
 
             BuildAvaloniaApp()
                 .StartWithClassicDesktopLifetime(args);
+        }
+        catch (Exception ex) when (OperatingSystem.IsWindows() && WindowsRenderStartupRecovery.IsLoadFailure(ex))
+        {
+            if (WindowsRenderStartupRecovery.TryRestart(args, AdminStatus == 1))
+                return;
+
+            CrashReportService.GenerateCrashReport(ex, "渲染原生库加载失败", true);
+            WindowsRenderStartupRecovery.ShowFailure();
+            Environment.ExitCode = 1;
         }
         catch (Exception ex)
         {
@@ -61,11 +68,13 @@ sealed class Program
     {
         try
         {
+            if (Environment.ProcessPath is not { } processPath)
+                return;
             var startInfo = new ProcessStartInfo
             {
                 UseShellExecute = true,
                 WorkingDirectory = Environment.CurrentDirectory,
-                FileName = Environment.ProcessPath ?? System.Reflection.Assembly.GetExecutingAssembly().Location,
+                FileName = processPath,
                 Arguments = "--admin",
                 Verb = "runas" // 请求管理员权限
             };

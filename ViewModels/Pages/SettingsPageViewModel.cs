@@ -1086,51 +1086,22 @@ public partial class SettingsPageViewModel : ViewModelBase
     /// 清除缓存
     /// </summary>
     [RelayCommand]
-    private void ClearCache()
+    private async Task ClearCacheAsync()
     {
-        try
+        await RestartAfterAsync(() =>
         {
             LocalStorageService.ClearAppRoot();
             ConfigService.ReloadFromStorage();
-
-            ShowToast("清除成功，正在重启应用~", true);
-
-            _ = Task.Run(async () =>
-            {
-                await Task.Delay(1500);
-                RestartApplication();
-            });
-        }
-        catch (Exception ex)
-        {
-            ShowToast($"清除失败: {ex.Message}");
-        }
+        }, "清除");
     }
 
     /// <summary>
     /// 重置配置文件
     /// </summary>
     [RelayCommand]
-    private void ResetConfig()
+    private async Task ResetConfigAsync()
     {
-        try
-        {
-            LocalStorageService.DeleteConfigFiles();
-            
-            // 显示成功 Toast
-            ShowToast("重置成功~", true);
-            
-            // 延迟重启，让用户看到Toast
-            Task.Delay(1500).ContinueWith(_ =>
-            {
-                // 重启应用
-                RestartApplication();
-            });
-        }
-        catch (Exception ex)
-        {
-            ShowToast($"重置失败: {ex.Message}");
-        }
+        await RestartAfterAsync(LocalStorageService.DeleteConfigFiles, "重置");
     }
 
     /// <summary>
@@ -1283,18 +1254,61 @@ public partial class SettingsPageViewModel : ViewModelBase
     /// 重启应用程序
     /// </summary>
     [RelayCommand]
-    private static void RestartApplication()
-    {
-        // 启动新进程
-        var processStartInfo = new System.Diagnostics.ProcessStartInfo
-        {
-            FileName = System.Diagnostics.Process.GetCurrentProcess().MainModule?.FileName ?? "",
-            UseShellExecute = true
-        };
-        System.Diagnostics.Process.Start(processStartInfo);
+    private Task RestartApplicationAsync() => RestartAfterAsync();
 
-        // 关闭当前应用程序
-        System.Environment.Exit(0);
+    private bool _restartInProgress;
+
+    private async Task RestartAfterAsync(Action? prepare = null, string operation = "")
+    {
+        if (_restartInProgress)
+            return;
+        _restartInProgress = true;
+        try
+        {
+            if (prepare != null)
+            {
+                try
+                {
+                    prepare();
+                }
+                catch (Exception ex)
+                {
+                    ShowToast($"{operation}失败: {ex.Message}");
+                    return;
+                }
+                ShowToast($"{operation}成功，正在重启应用~", true);
+                await Task.Delay(1500);
+            }
+
+            var fileName = LocalStorageService.IsAppImageEnvironment
+                ? Environment.GetEnvironmentVariable("APPIMAGE")
+                : Environment.ProcessPath;
+            if (string.IsNullOrEmpty(fileName))
+                throw new InvalidOperationException("未找到当前程序的启动路径。");
+
+            var startInfo = new ProcessStartInfo(fileName)
+            {
+                UseShellExecute = true,
+                WorkingDirectory = Environment.CurrentDirectory
+            };
+            if (string.Equals(Path.GetFileNameWithoutExtension(fileName), "dotnet", StringComparison.OrdinalIgnoreCase))
+                startInfo.ArgumentList.Add(Environment.GetCommandLineArgs()[0]);
+            if (OperatingSystem.IsWindows() && Program.AdminStatus == 1)
+                startInfo.ArgumentList.Add("--admin");
+
+            using var process = Process.Start(startInfo)
+                ?? throw new InvalidOperationException("系统没有返回新进程。");
+            Environment.Exit(0);
+        }
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException
+            or IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            ShowToast($"无法自动重启，请手动关闭并重新打开应用：{ex.Message}");
+        }
+        finally
+        {
+            _restartInProgress = false;
+        }
     }
 
     /// <summary>

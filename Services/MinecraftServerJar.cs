@@ -18,7 +18,8 @@ internal static class MinecraftServerJar
     {
         try
         {
-            using var archive = ZipFile.OpenRead(jarPath);
+            using var file = File.OpenRead(jarPath);
+            using var archive = MinecraftJarArchive.Open(file);
             var manifest = ReadManifest(archive);
             var mainClass = manifest.GetValueOrDefault("Main-Class");
             if (mainClass is not ("io.papermc.paperclip.Main" or "io.papermc.paperclip.Paperclip"
@@ -28,10 +29,10 @@ internal static class MinecraftServerJar
                 return null;
 
             var gameVersion = MinecraftVersionMetadata.ReadJarVersion(archive);
-            var versions = archive.GetEntry("META-INF/versions.list");
-            if (versions is { Length: > 0 and <= 64 * 1024 })
+            var versions = MinecraftJarArchive.ReadEntry(archive, "META-INF/versions.list", 64 * 1024);
+            if (versions != null)
             {
-                using var reader = new StreamReader(versions.Open());
+                using var reader = new StreamReader(new MemoryStream(versions, writable: false));
                 while (reader.ReadLine() is { } line)
                 {
                     var fields = line.Split('\t');
@@ -45,7 +46,7 @@ internal static class MinecraftServerJar
                     if (!Convert.ToHexString(SHA256.HashData(stream)).Equals(fields[0], StringComparison.OrdinalIgnoreCase))
                         continue;
                     stream.Position = 0;
-                    using var core = new ZipArchive(stream);
+                    using var core = MinecraftJarArchive.Open(stream);
                     var coreManifest = ReadManifest(core);
                     gameVersion = MinecraftVersionMetadata.ReadJarVersion(core) ?? gameVersion;
                     return new MinecraftServerRelease(gameVersion, GetBrand(coreManifest), GetBuild(coreManifest));
@@ -73,10 +74,11 @@ internal static class MinecraftServerJar
     private static Dictionary<string, string> ReadManifest(ZipArchive jar)
     {
         var fields = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        if (jar.GetEntry("META-INF/MANIFEST.MF") is not { Length: > 0 and <= 64 * 1024 } entry)
+        var bytes = MinecraftJarArchive.ReadEntry(jar, "META-INF/MANIFEST.MF", 64 * 1024);
+        if (bytes == null)
             return fields;
 
-        using var reader = new StreamReader(entry.Open());
+        using var reader = new StreamReader(new MemoryStream(bytes, writable: false));
         string? field = null;
         while (reader.ReadLine() is { Length: > 0 } line)
         {

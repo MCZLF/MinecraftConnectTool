@@ -163,6 +163,10 @@ internal sealed class ModCheckSession(CoreMode mode)
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
         }
+        catch (OutOfMemoryException)
+        {
+            log("[模组校验] 内存不足，已停止本次房主清单发布。");
+        }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or HttpRequestException
             or InvalidOperationException or ArgumentException or NotSupportedException)
         {
@@ -242,8 +246,16 @@ internal sealed class ModCheckSession(CoreMode mode)
                 return FinishWithoutComparison("房主清单暂不可用");
 
             Progress.Update(operation, "模组校验 · 正在定位 Minecraft 实例");
-            var local = await MinecraftModScanner.ScanRunningInstanceAsync(revocation,
-                progress: (done, total) => Progress.Scanning(operation, done, total));
+            ModManifest? local;
+            try
+            {
+                local = await MinecraftModScanner.ScanRunningInstanceAsync(revocation,
+                    progress: (done, total) => Progress.Scanning(operation, done, total));
+            }
+            catch (OutOfMemoryException)
+            {
+                return FinishWithoutComparison("内存不足，已停止模组扫描");
+            }
             if (local is null)
                 return FinishWithoutComparison("未能定位唯一的运行中 Minecraft 实例");
 

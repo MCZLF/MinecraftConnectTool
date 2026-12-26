@@ -588,7 +588,7 @@ public class ETModeService : IDisposable
 
     private static readonly HttpClient _httpClient = new() { Timeout = TimeSpan.FromSeconds(10) };
     private static readonly Regex PeerNodeRegex = new(
-        @"(?<![A-Za-z0-9])((tcp|udp|ws|wss|txt)://[^\s<>""'，。；;、（）()\[\]{}]+)",
+        @"(?<![A-Za-z0-9])((tcp|udp|quic|ws|wss|txt)://[^\s<>""'，。；;、（）()\[\]{}]+)",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private static readonly Regex HttpsSourceRegex = new(
         @"https://[^\s<>""'，。；;、（）()\[\]{}]+",
@@ -729,7 +729,7 @@ public class ETModeService : IDisposable
             return null;
 
         var scheme = uri.Scheme.ToLowerInvariant();
-        return scheme is "tcp" or "udp" or "ws" or "wss" or "txt" ? node : null;
+        return scheme is "tcp" or "udp" or "quic" or "ws" or "wss" or "txt" ? node : null;
     }
 
     // ============ 单例 ============

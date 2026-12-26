@@ -587,11 +587,28 @@ public class ETModeService : IDisposable
     ];
 
     private static readonly HttpClient _httpClient = new() { Timeout = TimeSpan.FromSeconds(10) };
-    private static readonly Regex NodeUrlRegex = new(@"((tcp|udp|wss?)://[^\s（(]+(?::\d+)?)", RegexOptions.Compiled);
+    private static readonly Regex PeerNodeRegex = new(
+        @"(?<![A-Za-z0-9])((tcp|udp|ws|wss|txt)://[^\s<>""'，。；;、（）()\[\]{}]+)",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex HttpsSourceRegex = new(
+        @"https://[^\s<>""'，。；;、（）()\[\]{}]+",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly char[] NodeTrailingPunctuation =
+        ['.', ',', ';', ':', '!', '?', '，', '。', '；', '：', '！', '？', ')', '）', ']', '】', '}', '》'];
 
     private async Task<List<string>> FetchPublicNodesAsync()
     {
         var result = new List<string>();
+        var knownNodes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var fetchedSources = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void AddNode(string? value)
+        {
+            var node = NormalizeNode(value);
+            if (node == null || !knownNodes.Add(node)) return;
+            result.Add(node);
+        }
+
         //尝试 ruixuan.online 监控 API（仅国内节点）
         try
         {
@@ -609,17 +626,37 @@ public class ETModeService : IDisposable
 
                     foreach (var monitor in group.MonitorList ?? [])
                     {
-                        // 跳过包含 * 的打码节点和海外节点
+                        // 跳过打码、海外及明确禁止中转的节点
                         var name = monitor.Name ?? "";
                         if (name.Contains('*')) continue;
                         if (name.Contains("海外")) continue;
+                        if (name.Contains("禁中转", StringComparison.OrdinalIgnoreCase)) continue;
 
-                        var match = NodeUrlRegex.Match(name);
-                        if (match.Success)
+                        // 标准节点和 txt:// 节点直接交给 EasyTier，不在客户端解析 txt://。
+                        foreach (var node in ExtractPeerNodes(name))
                         {
-                            var url = match.Groups[1].Value;
-                            if (!result.Contains(url))
-                                result.Add(url);
+                            AddNode(node);
+                        }
+
+                        // https:// 仅作为远程节点列表地址：读取其内容后提取合法节点，
+                        // 原始 https 地址绝不能传给 EasyTier --peers。
+                        foreach (var sourceUrl in ExtractHttpsSources(name))
+                        {
+                            if (!fetchedSources.Add(sourceUrl)) continue;
+
+                            try
+                            {
+                                var sourceContent = await _httpClient.GetStringAsync(sourceUrl);
+                                var sourceNodes = ExtractPeerNodes(sourceContent).ToList();
+                                foreach (var node in sourceNodes)
+                                    AddNode(node);
+
+                                Log($"[ET] 已从远程节点列表读取 {sourceNodes.Count} 个节点");
+                            }
+                            catch (Exception ex)
+                            {
+                                Log($"[ET] 读取远程节点列表失败: {ex.Message}");
+                            }
                         }
                     }
                 }
@@ -644,14 +681,55 @@ public class ETModeService : IDisposable
             fallbackNodes.AddRange(HardcodedFallbackNodes);
         }
 
-        foreach (var node in fallbackNodes)
+        foreach (var line in fallbackNodes)
         {
-            if (!result.Contains(node))
-                result.Add(node);
+            foreach (var node in ExtractPeerNodes(line))
+                AddNode(node);
         }
-        result = result.Where(n => !n.Contains('*')).ToList();//过滤不完整的节点
 
         return result;
+    }
+
+    private static IEnumerable<string> ExtractPeerNodes(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) yield break;
+
+        foreach (Match match in PeerNodeRegex.Matches(text))
+        {
+            var node = NormalizeNode(match.Groups[1].Value);
+            if (node != null)
+                yield return node;
+        }
+    }
+
+    private static IEnumerable<string> ExtractHttpsSources(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) yield break;
+
+        foreach (Match match in HttpsSourceRegex.Matches(text))
+        {
+            var source = match.Value.Trim().TrimEnd(NodeTrailingPunctuation);
+            if (Uri.TryCreate(source, UriKind.Absolute, out var uri) &&
+                uri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) &&
+                !string.IsNullOrWhiteSpace(uri.Host))
+            {
+                yield return uri.AbsoluteUri;
+            }
+        }
+    }
+
+    private static string? NormalizeNode(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return null;
+
+        var node = value.Trim().TrimEnd(NodeTrailingPunctuation);
+        if (node.Contains('*')) return null;
+        if (!Uri.TryCreate(node, UriKind.Absolute, out var uri) ||
+            string.IsNullOrWhiteSpace(uri.Host))
+            return null;
+
+        var scheme = uri.Scheme.ToLowerInvariant();
+        return scheme is "tcp" or "udp" or "ws" or "wss" or "txt" ? node : null;
     }
 
     // ============ 单例 ============

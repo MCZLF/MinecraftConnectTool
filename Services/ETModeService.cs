@@ -750,6 +750,14 @@ public class ETModeService : IDisposable
     // 状态
     private ETCoreState _state = ETCoreState.Stopped;
     private Process? _etProcess;
+    private readonly object _etLogDedupLock = new();
+    private readonly HashSet<string> _etLogDedupKeys = new(StringComparer.Ordinal);
+    private static readonly Regex EtLogTimestampRegex = new(
+        @"^\d{4}-\d{2}-\d{2}T[^\s]+\s+",
+        RegexOptions.Compiled);
+    private static readonly Regex EtLogDurationRegex = new(
+        @"\b\d+\.\d+(?=s\b)",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private int _rpcPort;
     private ScfServer? _scfServer;
     private ScfClient? _scfClient;
@@ -795,6 +803,26 @@ public class ETModeService : IDisposable
     private void LogToFile(string msg)
     {
         LocalStorageService.AppendAppLog($"{DateTime.Now:yyyy-MM-dd HH:mm:ss} [ET] {msg}{Environment.NewLine}");
+    }
+
+    private void LogEasyTierOutput(string line)
+    {
+        if (string.IsNullOrWhiteSpace(line)) return;
+
+        var dedupKey = EtLogTimestampRegex.Replace(line.Trim(), string.Empty);
+        dedupKey = EtLogDurationRegex.Replace(dedupKey, "<duration>");
+
+        lock (_etLogDedupLock)
+        {
+            // 防止长期运行时极端数量的唯一日志导致去重集合无限增长。
+            if (_etLogDedupKeys.Count >= 4096)
+                _etLogDedupKeys.Clear();
+
+            if (!_etLogDedupKeys.Add(dedupKey))
+                return;
+        }
+
+        Log($"[ET] {line}");
     }
 
     /// <summary>
@@ -1355,6 +1383,9 @@ public class ETModeService : IDisposable
     {
         try
         {
+            lock (_etLogDedupLock)
+                _etLogDedupKeys.Clear();
+
             _etProcess = new Process
             {
                 EnableRaisingEvents = true,
@@ -1371,8 +1402,8 @@ public class ETModeService : IDisposable
                     StandardErrorEncoding = Encoding.UTF8
                 }
             };
-            _etProcess.OutputDataReceived += (_, e) => { if (!string.IsNullOrEmpty(e.Data)) Log($"[ET] {e.Data}"); };
-            _etProcess.ErrorDataReceived += (_, e) => { if (!string.IsNullOrEmpty(e.Data)) Log($"[ET] {e.Data}"); };
+            _etProcess.OutputDataReceived += (_, e) => { if (!string.IsNullOrEmpty(e.Data)) LogEasyTierOutput(e.Data); };
+            _etProcess.ErrorDataReceived += (_, e) => { if (!string.IsNullOrEmpty(e.Data)) LogEasyTierOutput(e.Data); };
             _etProcess.Exited += (_, _) => { if (_state != ETCoreState.Stopped) { _state = ETCoreState.Stopped; CoreStopped?.Invoke(this, EventArgs.Empty); } };
             _etProcess.Start();
             _etProcess.BeginOutputReadLine();

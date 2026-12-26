@@ -601,12 +601,39 @@ public class ETModeService : IDisposable
         var result = new List<string>();
         var knownNodes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var fetchedSources = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        const int maxHttpsSourceDepth = 2;
 
         void AddNode(string? value)
         {
             var node = NormalizeNode(value);
             if (node == null || !knownNodes.Add(node)) return;
             result.Add(node);
+        }
+
+        async Task FetchHttpsSourceAsync(string sourceUrl, int depth)
+        {
+            if (depth > maxHttpsSourceDepth || !fetchedSources.Add(sourceUrl)) return;
+
+            try
+            {
+                var sourceContent = await _httpClient.GetStringAsync(sourceUrl);
+                var sourceNodes = ExtractPeerNodes(sourceContent).ToList();
+                foreach (var node in sourceNodes)
+                    AddNode(node);
+
+                Log($"[ET] 已从第 {depth} 层远程节点列表读取 {sourceNodes.Count} 个节点");
+
+                // 允许远程列表再引用一层 HTTPS 列表，但禁止继续深入，避免循环抓取。
+                if (depth < maxHttpsSourceDepth)
+                {
+                    foreach (var nestedSource in ExtractHttpsSources(sourceContent))
+                        await FetchHttpsSourceAsync(nestedSource, depth + 1);
+                }
+            }
+            catch (Exception ex)
+            {
+                Log($"[ET] 读取第 {depth} 层远程节点列表失败: {ex.Message}");
+            }
         }
 
         //尝试 ruixuan.online 监控 API（仅国内节点）
@@ -641,23 +668,7 @@ public class ETModeService : IDisposable
                         // https:// 仅作为远程节点列表地址：读取其内容后提取合法节点，
                         // 原始 https 地址绝不能传给 EasyTier --peers。
                         foreach (var sourceUrl in ExtractHttpsSources(name))
-                        {
-                            if (!fetchedSources.Add(sourceUrl)) continue;
-
-                            try
-                            {
-                                var sourceContent = await _httpClient.GetStringAsync(sourceUrl);
-                                var sourceNodes = ExtractPeerNodes(sourceContent).ToList();
-                                foreach (var node in sourceNodes)
-                                    AddNode(node);
-
-                                Log($"[ET] 已从远程节点列表读取 {sourceNodes.Count} 个节点");
-                            }
-                            catch (Exception ex)
-                            {
-                                Log($"[ET] 读取远程节点列表失败: {ex.Message}");
-                            }
-                        }
+                            await FetchHttpsSourceAsync(sourceUrl, 1);
                     }
                 }
             }

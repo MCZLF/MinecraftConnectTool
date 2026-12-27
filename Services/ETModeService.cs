@@ -653,11 +653,11 @@ public class ETModeService : IDisposable
 
                     foreach (var monitor in group.MonitorList ?? [])
                     {
-                        // 跳过打码、海外及明确禁止中转的节点
+                        // 跳过打码和海外节点；禁中转节点仍保留为 --peers，
+                        // 用于节点发现和尝试建立 P2P 直连。
                         var name = monitor.Name ?? "";
                         if (name.Contains('*')) continue;
                         if (name.Contains("海外")) continue;
-                        if (name.Contains("禁中转", StringComparison.OrdinalIgnoreCase)) continue;
 
                         // 标准节点和 txt:// 节点直接交给 EasyTier，不在客户端解析 txt://。
                         foreach (var node in ExtractPeerNodes(name))
@@ -752,11 +752,17 @@ public class ETModeService : IDisposable
     private Process? _etProcess;
     private readonly object _etLogDedupLock = new();
     private readonly HashSet<string> _etLogDedupKeys = new(StringComparer.Ordinal);
+    private readonly object _etFailureSummaryLock = new();
+    private readonly Dictionary<string, HashSet<string>> _etFailureSummary = new(StringComparer.Ordinal);
+    private Timer? _etFailureSummaryTimer;
     private static readonly Regex EtLogTimestampRegex = new(
         @"^\d{4}-\d{2}-\d{2}T[^\s]+\s+",
         RegexOptions.Compiled);
     private static readonly Regex EtLogDurationRegex = new(
         @"\b\d+\.\d+(?=s\b)",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex EtLogDestinationRegex = new(
+        "dst=\"([^\"]+)\"",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private int _rpcPort;
     private ScfServer? _scfServer;
@@ -809,20 +815,79 @@ public class ETModeService : IDisposable
     {
         if (string.IsNullOrWhiteSpace(line)) return;
 
-        var dedupKey = EtLogTimestampRegex.Replace(line.Trim(), string.Empty);
-        dedupKey = EtLogDurationRegex.Replace(dedupKey, "<duration>");
+        var fullMessage = $"[ET] {line}";
+        // APPLog.ini 保留 EasyTier 的完整原始输出；界面只显示旧版同样需要关注的连接错误，
+        // 避免成功握手、路由同步和中继状态持续刷屏。
+        LogToFile(fullMessage);
+        if (!ShouldDisplayEasyTierLine(line))
+            return;
 
-        lock (_etLogDedupLock)
+        AddEasyTierFailureSummary(line);
+    }
+
+    private static bool ShouldDisplayEasyTierLine(string line)
+    {
+        return line.Contains("connect to peer error", StringComparison.OrdinalIgnoreCase)
+            || line.Contains("resolve txt record failed", StringComparison.OrdinalIgnoreCase)
+            || line.Contains("connect timeout", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private void AddEasyTierFailureSummary(string line)
+    {
+        var reason = GetEasyTierFailureReason(line);
+        var destination = EtLogDestinationRegex.Match(line).Groups[1].Value;
+        if (string.IsNullOrWhiteSpace(destination))
+            destination = line;
+
+        lock (_etFailureSummaryLock)
         {
-            // 防止长期运行时极端数量的唯一日志导致去重集合无限增长。
-            if (_etLogDedupKeys.Count >= 4096)
-                _etLogDedupKeys.Clear();
+            if (!_etFailureSummary.TryGetValue(reason, out var destinations))
+            {
+                destinations = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                _etFailureSummary[reason] = destinations;
+            }
 
-            if (!_etLogDedupKeys.Add(dedupKey))
+            destinations.Add(destination);
+            _etFailureSummaryTimer?.Dispose();
+            _etFailureSummaryTimer = new Timer(
+                static state => ((ETModeService)state!).FlushEasyTierFailureSummary(),
+                this,
+                TimeSpan.FromSeconds(3),
+                Timeout.InfiniteTimeSpan);
+        }
+    }
+
+    private static string GetEasyTierFailureReason(string line)
+    {
+        if (line.Contains("resolve txt record failed", StringComparison.OrdinalIgnoreCase))
+            return "TXT 记录解析失败";
+        if (line.Contains("connect timeout", StringComparison.OrdinalIgnoreCase))
+            return "连接超时";
+        if (line.Contains("WaitRespError", StringComparison.OrdinalIgnoreCase)
+            || line.Contains("handshake", StringComparison.OrdinalIgnoreCase))
+            return "握手失败";
+        return "连接失败";
+    }
+
+    private void FlushEasyTierFailureSummary()
+    {
+        Dictionary<string, int> summary;
+        lock (_etFailureSummaryLock)
+        {
+            if (_etFailureSummary.Count == 0)
                 return;
+
+            summary = _etFailureSummary.ToDictionary(
+                pair => pair.Key,
+                pair => pair.Value.Count,
+                StringComparer.Ordinal);
+            _etFailureSummary.Clear();
+            _etFailureSummaryTimer?.Dispose();
+            _etFailureSummaryTimer = null;
         }
 
-        Log($"[ET] {line}");
+        foreach (var (reason, count) in summary)
+            LogMessage?.Invoke(this, $"[ET] 有 {count} 个节点连接失败，原因：{reason}");
     }
 
     /// <summary>
@@ -1302,6 +1367,13 @@ public class ETModeService : IDisposable
             _etProcess = null;
         }
 
+        lock (_etFailureSummaryLock)
+        {
+            _etFailureSummary.Clear();
+            _etFailureSummaryTimer?.Dispose();
+            _etFailureSummaryTimer = null;
+        }
+
         // 确保所有 easytier-core 进程都被清理
         try
         {
@@ -1385,6 +1457,12 @@ public class ETModeService : IDisposable
         {
             lock (_etLogDedupLock)
                 _etLogDedupKeys.Clear();
+            lock (_etFailureSummaryLock)
+            {
+                _etFailureSummary.Clear();
+                _etFailureSummaryTimer?.Dispose();
+                _etFailureSummaryTimer = null;
+            }
 
             _etProcess = new Process
             {

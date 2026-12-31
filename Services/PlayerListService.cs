@@ -73,7 +73,7 @@ public class PlayerListService
     }
 
     private readonly HttpClient _httpClient;
-    internal const string ServerBaseUrl = "http://room2.mct.mczlf.loft.games";
+    internal const string ServerBaseUrl = "https://room2.mct.mczlf.loft.games";
     private readonly string _baseUrl;
     private static readonly JsonSerializerOptions ResponseOptions = new(JsonSerializerDefaults.Web);
     private readonly object _sessionGate = new();

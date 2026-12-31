@@ -580,6 +580,7 @@ public class ETModeService : IDisposable
 
     // 公共节点获取
     private const string RuixuanApiUrl = "https://ruixuan.online/uptime/api/status-page/easytier";
+    private const string RuixuanEdgeApiUrl = "https://ethelp.mct.mczlf.loft.games/uptime/api/status-page/easytier";
     private const string FallbackApiUrl = "https://api.mct.mczlf.loft.games/007/ETFullBack";
     private static readonly string[] HardcodedFallbackNodes =
     [
@@ -637,12 +638,17 @@ public class ETModeService : IDisposable
         }
 
         //尝试 ruixuan.online 监控 API（仅国内节点）
-        try
+        var nodeSourceUrls = new[] { RuixuanApiUrl, RuixuanEdgeApiUrl, RuixuanEdgeApiUrl };
+        var nodeSourceSucceeded = false;
+        foreach (var nodeSourceUrl in nodeSourceUrls)
         {
-            var response = await _httpClient.GetStringAsync(RuixuanApiUrl);
+            try
+            {
+            var response = await _httpClient.GetStringAsync(nodeSourceUrl);
             var ruixuanDto = JsonSerializer.Deserialize<RuixuanStatusDto>(response);
             if (ruixuanDto?.PublicGroupList != null)
             {
+                nodeSourceSucceeded = true;
                 foreach (var group in ruixuanDto.PublicGroupList)
                 {
                     // 只取 "社区公共节点" 组，跳过海外节点和 Web 控制台
@@ -673,7 +679,18 @@ public class ETModeService : IDisposable
                 }
             }
         }
-        catch { }
+            catch
+            {
+            }
+
+            if (nodeSourceSucceeded)
+                break;
+
+            Log($"[ET] 公共节点源不可用，已尝试 {nodeSourceUrl}");
+        }
+
+        if (!nodeSourceSucceeded)
+            Log("[ET] 公共节点列表三次获取均失败，跳过公共节点源");
 
         //补充 fallback 节点
         var fallbackNodes = new List<string>();
